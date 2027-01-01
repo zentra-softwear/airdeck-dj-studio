@@ -2,34 +2,44 @@ import type { DeckId } from './studio';
 
 export interface DeckMeta {
   id: DeckId;
-  num: string;
+  fingers: 1 | 2 | 3 | 4;
   title: string;
+  uppercaseTitle: string;
   subtitle: string;
+  color: string;
 }
 
 export const STUDIO_DECKS: DeckMeta[] = [
   {
     id: 'beats',
-    num: '01',
-    title: 'Beat Deck',
-    subtitle: 'Air-Pads reales y secuenciador',
+    fingers: 1,
+    title: 'Beats',
+    uppercaseTitle: 'BEATS',
+    subtitle: 'Kick · Snare · Hi-Hat · Clap',
+    color: '#5ceeff',
   },
   {
-    id: 'mixer',
-    num: '02',
-    title: 'DJ Mixer & FX',
-    subtitle: 'Filtros gestuales y WAV',
+    id: 'bass',
+    fingers: 2,
+    title: 'Bass',
+    uppercaseTitle: 'BASS',
+    subtitle: 'Líneas de bajo real muestreado',
+    color: '#f59e42',
   },
   {
-    id: 'mic',
-    num: '03',
-    title: 'Mic → Instrumento',
-    subtitle: 'Tararea melodía o ritmo real',
+    id: 'melody',
+    fingers: 3,
+    title: 'Melody',
+    uppercaseTitle: 'MELODY',
+    subtitle: 'Acordes reales y Mic → Instrumento',
+    color: '#a78bfa',
   },
   {
-    id: 'library',
-    num: '04',
-    title: 'Biblioteca & Sampler',
-    subtitle: 'SoundFonts y tus .WAV/.MP3',
+    id: 'fx',
+    fingers: 4,
+    title: 'FX',
+    uppercaseTitle: 'FX',
+    subtitle: 'Filtro DJ · Delay · Reverb en el aire',
+    color: '#34d399',
   },
 ];

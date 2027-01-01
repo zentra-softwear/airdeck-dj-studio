@@ -1,4 +1,4 @@
-export type DeckId = 'beats' | 'mixer' | 'mic' | 'library';
+export type DeckId = 'beats' | 'bass' | 'melody' | 'fx';
 
 export type CanonicalDrumRole =
   | 'kick'
@@ -69,9 +69,7 @@ export type ScaleType =
   | 'phrygian';
 
 export interface SequencerPattern {
-  /** Map from pad index (0..7) to 16 booleans */
   steps: boolean[][];
-  /** Velocity per step (0..1) */
   velocities: number[][];
 }
 
@@ -96,14 +94,13 @@ export interface CustomSamplePad {
 }
 
 export interface DjFxState {
-  /** -1 = full low-pass, 0 = neutral bypass, +1 = full high-pass */
   filterPosition: number;
-  filterResonance: number; // 0.5..12
-  delayMix: number; // 0..0.75
-  delayFeedback: number; // 0..0.75
+  filterResonance: number;
+  delayMix: number;
+  delayFeedback: number;
   delayDivision: '1/8' | '1/4' | '3/16';
-  reverbMix: number; // 0..0.8
-  masterVolume: number; // 0..1.2
+  reverbMix: number;
+  masterVolume: number;
 }
 
 export interface TrackMixerState {
@@ -136,21 +133,39 @@ export interface NormalizedPoint {
 export interface HandCursorState {
   handIndex: number;
   handedness: 'Left' | 'Right';
-  x: number; // 0..1 mirrored screen X
+  x: number; // 0..1 mirrored screen X (pinch / index midpoint)
   y: number; // 0..1 screen Y
   isPinching: boolean;
   pinchDistance: number;
   isOpenPalm: boolean;
   isFist: boolean;
+  extendedFingers: number;
   downwardVelocity: number;
   horizontalVelocity: number;
-  hoveredPadIndex: number | null;
+  hoveredPadIndex: number | null; // 0..3 quadrant pads, or -1 for center LOOP ring
+}
+
+export interface PinchRipple {
+  id: number;
+  x: number; // 0..1
+  y: number; // 0..1
+  color: string;
+  startedAt: number;
 }
 
 export interface GestureEvent {
-  type: 'swipe-left' | 'swipe-right' | 'pad-hit' | 'fx-update' | 'transport-toggle';
+  type:
+    | 'swipe-left'
+    | 'swipe-right'
+    | 'pad-hit'
+    | 'loop-toggle'
+    | 'mode-select'
+    | 'fx-update';
   padIndex?: number;
+  mode?: DeckId;
   velocity?: number;
+  x?: number;
+  y?: number;
   fxX?: number;
   fxY?: number;
   timestamp: number;
@@ -160,6 +175,8 @@ export interface EngineLoadStatus {
   drumKitId: string;
   drumKitReady: boolean;
   drumKitProgress: number;
+  bassInstrumentId: string;
+  bassReady: boolean;
   instrumentId: string;
   instrumentReady: boolean;
   instrumentProgress: number;

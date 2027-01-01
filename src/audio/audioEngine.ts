@@ -72,6 +72,9 @@ class AirDeckAudioEngine {
   private activeDrumKit: DrumMachine | null = null;
   private activePads: DrumPadConfig[] = DEFAULT_DRUM_PADS;
 
+  private activeBassInstrumentId = 'slap-bass';
+  private activeBassInstrument: PlayableMelodicInstrument | null = null;
+
   private activeInstrumentId = 'grand-piano';
   private activeInstrument: PlayableMelodicInstrument | null = null;
 
@@ -99,6 +102,8 @@ class AirDeckAudioEngine {
     drumKitId: 'TR-808',
     drumKitReady: false,
     drumKitProgress: 0,
+    bassInstrumentId: 'slap-bass',
+    bassReady: false,
     instrumentId: 'grand-piano',
     instrumentReady: false,
     instrumentProgress: 0,
@@ -259,8 +264,62 @@ class AirDeckAudioEngine {
     this.getAudioContext();
     await Promise.all([
       this.loadDrumKit(this.activeDrumKitId),
+      this.loadBassInstrument(this.activeBassInstrumentId),
       this.loadMelodicInstrument(this.activeInstrumentId),
     ]);
+  }
+
+  public async loadBassInstrument(instrumentId: string): Promise<void> {
+    const ctx = this.getAudioContext();
+    const def: MelodicInstrumentDefinition =
+      REAL_MELODIC_INSTRUMENTS.find((item) => item.id === instrumentId) ??
+      REAL_MELODIC_INSTRUMENTS.find((item) => item.id === 'slap-bass') ??
+      REAL_MELODIC_INSTRUMENTS[0];
+    this.activeBassInstrumentId = def.id;
+
+    const cached = this.melodicCache.get(def.id);
+    if (cached) {
+      this.activeBassInstrument = cached;
+      this.emitStatus({ bassInstrumentId: def.id, bassReady: true });
+      return;
+    }
+
+    this.emitStatus({ bassInstrumentId: def.id, bassReady: false });
+
+    try {
+      const destination = this.melodyBus ?? ctx.destination;
+      const instance = new Soundfont(ctx, {
+        instrument: def.smplrInstrument,
+        kit: def.kit ?? 'MusyngKite',
+        destination,
+        storage: this.storage ?? undefined,
+      });
+      await instance.load;
+      this.melodicCache.set(def.id, instance);
+      if (this.activeBassInstrumentId === def.id) {
+        this.activeBassInstrument = instance;
+        this.emitStatus({ bassInstrumentId: def.id, bassReady: true });
+      }
+    } catch {
+      this.emitStatus({ bassReady: false });
+    }
+  }
+
+  public playBassNote(
+    midi: number,
+    options?: { velocity?: number; durationSec?: number; time?: number }
+  ): void {
+    const ctx = this.getAudioContext();
+    if (!this.activeBassInstrument) {
+      void this.loadBassInstrument(this.activeBassInstrumentId);
+      return;
+    }
+    this.activeBassInstrument.start({
+      note: Math.max(28, Math.min(64, midi)),
+      velocity: Math.max(30, Math.min(127, Math.round(options?.velocity ?? 108))),
+      duration: Math.max(0.14, options?.durationSec ?? 0.45),
+      time: options?.time ?? ctx.currentTime,
+    });
   }
 
   public async loadDrumKit(kitId: string): Promise<DrumPadConfig[]> {

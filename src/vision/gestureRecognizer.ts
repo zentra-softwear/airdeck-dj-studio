@@ -14,11 +14,14 @@ interface TrailSample {
 interface PerHandMemory {
   wasPinching: boolean;
   lastHitTime: number;
-  lastSwipeTime: number;
+  lastLoopToggleTime: number;
   trail: TrailSample[];
   prevY: number;
   prevT: number;
   strikeArmed: boolean;
+  fingerHoldCount: number;
+  fingerHoldStartMs: number;
+  lastModeSwitchTime: number;
 }
 
 export interface GestureRecognizerConfig {
@@ -27,42 +30,53 @@ export interface GestureRecognizerConfig {
   swipeCooldownMs: number;
   airStrikeVelocityThreshold: number;
   hitCooldownMs: number;
+  loopToggleCooldownMs: number;
   pinchEnterRatio: number;
   pinchExitRatio: number;
+  fingerModeHoldMs: number;
 }
 
 const DEFAULT_CONFIG: GestureRecognizerConfig = {
-  swipeDistanceThreshold: 0.23,
-  swipeVelocityThreshold: 0.9,
-  swipeCooldownMs: 750,
-  airStrikeVelocityThreshold: 1.35,
-  hitCooldownMs: 170,
-  pinchEnterRatio: 0.36,
-  pinchExitRatio: 0.48,
+  swipeDistanceThreshold: 0.24,
+  swipeVelocityThreshold: 0.92,
+  swipeCooldownMs: 780,
+  airStrikeVelocityThreshold: 1.45,
+  hitCooldownMs: 165,
+  loopToggleCooldownMs: 750,
+  pinchEnterRatio: 0.42,
+  pinchExitRatio: 0.54,
+  fingerModeHoldMs: 620,
 };
 
 function dist2D(a: NormalizedPoint, b: NormalizedPoint): number {
-  const dx = a.x - b.x;
-  const dy = a.y - b.y;
-  return Math.hypot(dx, dy);
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
 /**
- * Maps a mirrored normalized hand cursor (x in 0..1, y in 0..1) onto our 4x2 (8-pad) hardware grid.
- * Uses a comfortable active zone inside the camera frame so edges are easy to reach.
+ * Maps a mirrored normalized hand cursor (x in 0..1, y in 0..1) onto the AR stage:
+ *  -1 -> Center circular LOOP dial
+ *   0 -> Top-Left quadrant (KICK / Bass 1 / Melody 1 / LPF)
+ *   1 -> Top-Right quadrant (SNARE / Bass 2 / Melody 2 / HPF)
+ *   2 -> Bottom-Left quadrant (HI-HAT / Bass 3 / Melody 3 / DELAY)
+ *   3 -> Bottom-Right quadrant (CLAP / Bass 4 / Melody 4 / REVERB)
  */
 export function mapCursorToPadIndex(x: number, y: number): number | null {
-  if (x < 0.06 || x > 0.94 || y < 0.12 || y > 0.94) return null;
-  const normX = (x - 0.06) / 0.88;
-  const normY = (y - 0.12) / 0.82;
-  const col = Math.min(3, Math.max(0, Math.floor(normX * 4)));
-  const row = Math.min(1, Math.max(0, Math.floor(normY * 2)));
-  return row * 4 + col;
+  if (x < 0.03 || x > 0.97 || y < 0.06 || y > 0.94) return null;
+
+  // Center LOOP ring (scaled slightly on X for typical 16:9 aspect ratio)
+  const dxCenter = (x - 0.5) * 1.45;
+  const dyCenter = y - 0.5;
+  if (Math.hypot(dxCenter, dyCenter) < 0.165) {
+    return -1;
+  }
+
+  const col = x < 0.5 ? 0 : 1;
+  const row = y < 0.5 ? 0 : 1;
+  return row * 2 + col;
 }
 
 /**
- * Counts how many non-thumb fingers are extended by comparing fingertip-to-wrist
- * distance against PIP-joint-to-wrist distance.
+ * Counts how many non-thumb fingers (index, middle, ring, pinky) are extended.
  */
 export function countExtendedFingers(landmarks: NormalizedPoint[]): number {
   if (landmarks.length < 21) return 0;
@@ -83,13 +97,13 @@ export function countExtendedFingers(landmarks: NormalizedPoint[]): number {
   return count;
 }
 
-/**
- * Stateful, pure-math hand gesture recognizer translating MediaPipe 21-point landmarks
- * into tactile DJ interactions:
- *  - Open-palm horizontal swipe -> swipe-left / swipe-right between interfaces
- *  - Pinch tap or downward air-drum strike -> velocity-sensitive beat pad trigger
- *  - Open-palm XY tracking on Mixer deck (or Pinch-drag) -> real-time DJ Filter & FX sweep
- */
+const FINGER_TO_MODE: Record<number, DeckId> = {
+  1: 'beats',
+  2: 'bass',
+  3: 'melody',
+  4: 'fx',
+};
+
 export class GestureRecognizer {
   private memory = new Map<number, PerHandMemory>();
   private globalSwipeCooldownUntil = 0;
@@ -104,18 +118,20 @@ export class GestureRecognizer {
     this.globalSwipeCooldownUntil = 0;
   }
 
-  public updateConfig(patch: Partial<GestureRecognizerConfig>): void {
-    this.config = { ...this.config, ...patch };
-  }
-
   public processHands(
     hands: Array<{ landmarks: NormalizedPoint[]; handedness: 'Left' | 'Right' }>,
     timestampMs: number,
     activeDeck: DeckId,
-    options?: { enableAirStrike?: boolean; enableSwipe?: boolean; enableFxControl?: boolean }
+    options?: {
+      enableAirStrike?: boolean;
+      enableSwipe?: boolean;
+      enableFingerModes?: boolean;
+      enableFxControl?: boolean;
+    }
   ): { cursors: HandCursorState[]; events: GestureEvent[] } {
     const enableAirStrike = options?.enableAirStrike ?? true;
     const enableSwipe = options?.enableSwipe ?? true;
+    const enableFingerModes = options?.enableFingerModes ?? true;
     const enableFxControl = options?.enableFxControl ?? true;
 
     const cursors: HandCursorState[] = [];
@@ -129,31 +145,33 @@ export class GestureRecognizer {
       if (!mem) {
         mem = {
           wasPinching: false,
-          lastHitTime: 0,
-          lastSwipeTime: 0,
+          lastHitTime: -Infinity,
+          lastLoopToggleTime: -Infinity,
           trail: [],
-          prevY: lm[8].y,
+          prevY: (lm[8].y + lm[4].y) * 0.5,
           prevT: timestampMs,
           strikeArmed: true,
+          fingerHoldCount: 0,
+          fingerHoldStartMs: timestampMs,
+          lastModeSwitchTime: -Infinity,
         };
         this.memory.set(handIndex, mem);
       }
 
-      // Mirror X so user's right hand moves cursor right on screen
       const indexTip = lm[8];
       const thumbTip = lm[4];
       const palmCenter = lm[9];
       const wrist = lm[0];
 
-      const cursorX = 1 - indexTip.x;
-      const cursorY = indexTip.y;
+      // Exact pinch center (matches concentric ripple centered on thumb+index pinch)
+      const cursorX = 1 - (indexTip.x + thumbTip.x) * 0.5;
+      const cursorY = (indexTip.y + thumbTip.y) * 0.5;
       const palmX = 1 - palmCenter.x;
       const palmY = palmCenter.y;
 
       const palmScale = Math.max(0.05, dist2D(wrist, palmCenter));
       const pinchRatio = dist2D(thumbTip, indexTip) / palmScale;
 
-      // Hysteresis for reliable pinch triggering
       const isPinching = mem.wasPinching
         ? pinchRatio < this.config.pinchExitRatio
         : pinchRatio < this.config.pinchEnterRatio;
@@ -162,7 +180,7 @@ export class GestureRecognizer {
       const isOpenPalm = extendedFingers >= 4 && !isPinching;
       const isFist = extendedFingers === 0 && !isPinching;
 
-      // Maintain 240ms sliding trail for swipe gesture detection
+      // Sliding 240ms trail for horizontal open-palm swipe
       mem.trail.push({ x: palmX, y: palmY, t: timestampMs });
       while (mem.trail.length > 1 && timestampMs - mem.trail[0].t > 240) {
         mem.trail.shift();
@@ -192,34 +210,54 @@ export class GestureRecognizer {
             timestamp: timestampMs,
           });
           this.globalSwipeCooldownUntil = timestampMs + this.config.swipeCooldownMs;
-          mem.lastSwipeTime = timestampMs;
           mem.trail = [];
         }
       }
 
       const hoveredPadIndex = mapCursorToPadIndex(cursorX, cursorY);
 
-      // Beat Pads / Sampler Air-Drumming & Pinch Triggering
-      const canTriggerPads = activeDeck === 'beats' || activeDeck === 'library';
-      if (canTriggerPads && hoveredPadIndex !== null) {
-        const pinchJustTriggered = isPinching && !mem.wasPinching;
+      // Pinch rising edge: trigger quadrant pad OR toggle center LOOP ring
+      const pinchJustTriggered = isPinching && !mem.wasPinching;
+      if (hoveredPadIndex === -1) {
+        if (
+          pinchJustTriggered &&
+          timestampMs - mem.lastLoopToggleTime >= this.config.loopToggleCooldownMs
+        ) {
+          events.push({
+            type: 'loop-toggle',
+            x: cursorX,
+            y: cursorY,
+            timestamp: timestampMs,
+          });
+          mem.lastLoopToggleTime = timestampMs;
+        }
+      } else if (hoveredPadIndex !== null && hoveredPadIndex >= 0) {
         const cooldownElapsed = timestampMs - mem.lastHitTime >= this.config.hitCooldownMs;
 
         if (pinchJustTriggered && cooldownElapsed) {
           events.push({
             type: 'pad-hit',
             padIndex: hoveredPadIndex,
-            velocity: 0.92,
+            velocity: 0.94,
+            x: cursorX,
+            y: cursorY,
             timestamp: timestampMs,
           });
           mem.lastHitTime = timestampMs;
-        } else if (enableAirStrike && !isOpenPalm && cooldownElapsed) {
+        } else if (
+          enableAirStrike &&
+          activeDeck !== 'fx' &&
+          !isOpenPalm &&
+          cooldownElapsed
+        ) {
           if (downwardVelocity > this.config.airStrikeVelocityThreshold && mem.strikeArmed) {
-            const vel = Math.max(0.45, Math.min(1.0, downwardVelocity / 2.8));
+            const vel = Math.max(0.5, Math.min(1.0, downwardVelocity / 2.8));
             events.push({
               type: 'pad-hit',
               padIndex: hoveredPadIndex,
               velocity: vel,
+              x: cursorX,
+              y: cursorY,
               timestamp: timestampMs,
             });
             mem.lastHitTime = timestampMs;
@@ -230,14 +268,53 @@ export class GestureRecognizer {
         }
       }
 
-      // Continuous DJ Filter & FX XY control when on Mixer deck with pinching or open palm
-      if (enableFxControl && activeDeck === 'mixer' && (isPinching || isOpenPalm) && Math.abs(horizontalVelocity) < 0.8) {
+      // Continuous DJ FX sweep in FX mode while pinching or hovering steadily
+      if (
+        enableFxControl &&
+        activeDeck === 'fx' &&
+        (isPinching || isOpenPalm) &&
+        Math.abs(horizontalVelocity) < 0.85
+      ) {
         events.push({
           type: 'fx-update',
-          fxX: Math.max(0, Math.min(1, palmX)),
-          fxY: Math.max(0, Math.min(1, 1 - palmY)),
+          fxX: Math.max(0, Math.min(1, cursorX)),
+          fxY: Math.max(0, Math.min(1, 1 - cursorY)),
           timestamp: timestampMs,
         });
+      }
+
+      // Finger-count mode switching (hold 1/2/3/4 fingers clearly in upper-center or lower zone, not pinching)
+      const isSteady = Math.abs(horizontalVelocity) < 0.45 && Math.abs(downwardVelocity) < 0.5;
+      if (
+        enableFingerModes &&
+        !isPinching &&
+        isSteady &&
+        extendedFingers >= 1 &&
+        extendedFingers <= 4 &&
+        palmY > 0.58 // Hold fingers up in lower/bottom dock zone to switch modes cleanly without misfires
+      ) {
+        if (mem.fingerHoldCount === extendedFingers) {
+          if (
+            timestampMs - mem.fingerHoldStartMs >= this.config.fingerModeHoldMs &&
+            timestampMs - mem.lastModeSwitchTime >= 1100
+          ) {
+            const targetMode = FINGER_TO_MODE[extendedFingers];
+            if (targetMode && targetMode !== activeDeck) {
+              events.push({
+                type: 'mode-select',
+                mode: targetMode,
+                timestamp: timestampMs,
+              });
+              mem.lastModeSwitchTime = timestampMs;
+            }
+          }
+        } else {
+          mem.fingerHoldCount = extendedFingers;
+          mem.fingerHoldStartMs = timestampMs;
+        }
+      } else {
+        mem.fingerHoldCount = 0;
+        mem.fingerHoldStartMs = timestampMs;
       }
 
       mem.wasPinching = isPinching;
@@ -253,17 +330,15 @@ export class GestureRecognizer {
         pinchDistance: pinchRatio,
         isOpenPalm,
         isFist,
+        extendedFingers,
         downwardVelocity,
         horizontalVelocity,
         hoveredPadIndex,
       });
     });
 
-    // Clean up memory for hands that left the frame
     for (const key of this.memory.keys()) {
-      if (key >= hands.length) {
-        this.memory.delete(key);
-      }
+      if (key >= hands.length) this.memory.delete(key);
     }
 
     return { cursors, events };

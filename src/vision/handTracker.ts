@@ -1,5 +1,5 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import type { NormalizedPoint } from '../types/studio';
+import type { NormalizedPoint, PinchRipple } from '../types/studio';
 
 const WASM_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm';
 const MODEL_URL =
@@ -12,6 +12,8 @@ export const HAND_CONNECTIONS: ReadonlyArray<[number, number]> = [
   [9, 13], [13, 14], [14, 15], [15, 16],
   [13, 17], [17, 18], [18, 19], [19, 20],
   [0, 17],
+  // Palm web geometry for crisp AR skeletal visual matching reference mockup
+  [1, 5], [5, 17], [0, 9], [0, 13],
 ];
 
 export interface DetectedHandFrame {
@@ -41,7 +43,6 @@ export async function getHandLandmarker(): Promise<HandLandmarker> {
         minTrackingConfidence: 0.5,
       });
     } catch {
-      // Fallback cleanly to CPU delegate if WebGL GPU delegate is unavailable
       landmarkerInstance = await HandLandmarker.createFromOptions(vision, {
         baseOptions: {
           modelAssetPath: MODEL_URL,
@@ -71,7 +72,6 @@ export function detectHandsOnVideo(
 
   return result.landmarks.map((lmList, idx) => {
     const rawLabel = result.handedness?.[idx]?.[0]?.categoryName ?? 'Right';
-    // Mirror handedness label because webcam view is mirrored like a real mirror
     const handedness: 'Left' | 'Right' = rawLabel === 'Left' ? 'Right' : 'Left';
     return {
       landmarks: lmList.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
@@ -81,24 +81,62 @@ export function detectHandsOnVideo(
 }
 
 /**
- * Draws the mirrored hand tracking skeleton and fingertip cursor onto the HUD overlay canvas.
+ * Draws full-screen AR glowing cyan hand skeletons, active pinch targets,
+ * and expanding concentric ripple rings directly over the live camera canvas.
  */
-export function drawHandSkeleton(
+export function drawArHandOverlay(
   ctx: CanvasRenderingContext2D,
   hands: DetectedHandFrame[],
   width: number,
   height: number,
-  activePinchHands: Set<number>
+  activePinchHands: Set<number>,
+  ripples: PinchRipple[],
+  nowMs: number,
+  accentColor = '#5ceeff'
 ): void {
   ctx.clearRect(0, 0, width, height);
+
+  // 1. Expanding concentric ripple rings (from pinches or clicks)
+  for (const ripple of ripples) {
+    const age = nowMs - ripple.startedAt;
+    const duration = 680;
+    if (age < 0 || age > duration) continue;
+    const progress = age / duration;
+    const cx = ripple.x * width;
+    const cy = ripple.y * height;
+
+    for (let ring = 0; ring < 3; ring++) {
+      const ringProgress = Math.max(0, progress - ring * 0.14);
+      if (ringProgress <= 0) continue;
+      const radius = 16 + ringProgress * 92;
+      const alpha = Math.max(0, (1 - ringProgress) * 0.72);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = ripple.color;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = ring === 0 ? 3 : 2;
+      ctx.shadowColor = ripple.color;
+      ctx.shadowBlur = 14;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   if (!hands.length) return;
 
+  // 2. Luminous cyan AR hand skeletons
   hands.forEach((hand, idx) => {
     const pinching = activePinchHands.has(idx);
-    const strokeColor = pinching ? '#f07427' : '#25c47f';
+    const stroke = pinching ? accentColor : '#67e8f9';
 
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = strokeColor;
+    ctx.save();
+    ctx.lineWidth = 2.1;
+    ctx.strokeStyle = stroke;
+    ctx.globalAlpha = 0.85;
+    ctx.shadowColor = stroke;
+    ctx.shadowBlur = pinching ? 14 : 8;
+
     ctx.beginPath();
     for (const [startIdx, endIdx] of HAND_CONNECTIONS) {
       const a = hand.landmarks[startIdx];
@@ -109,15 +147,35 @@ export function drawHandSkeleton(
     }
     ctx.stroke();
 
-    // Draw joints
+    // Glowing joint dots
     hand.landmarks.forEach((pt, lmIdx) => {
       const x = (1 - pt.x) * width;
       const y = pt.y * height;
-      const isTip = lmIdx === 4 || lmIdx === 8;
+      const isTip = lmIdx === 4 || lmIdx === 8 || lmIdx === 12 || lmIdx === 16 || lmIdx === 20;
       ctx.beginPath();
-      ctx.arc(x, y, isTip ? 5 : 2.5, 0, Math.PI * 2);
-      ctx.fillStyle = isTip ? '#f3f1ec' : strokeColor;
+      ctx.arc(x, y, isTip ? 4.8 : 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = isTip ? '#e0fbff' : stroke;
       ctx.fill();
     });
+
+    // Active concentric pinch aura around thumb+index midpoint
+    if (pinching) {
+      const thumb = hand.landmarks[4];
+      const index = hand.landmarks[8];
+      if (thumb && index) {
+        const px = (1 - (thumb.x + index.x) * 0.5) * width;
+        const py = ((thumb.y + index.y) * 0.5) * height;
+        for (const r of [16, 30, 44]) {
+          ctx.beginPath();
+          ctx.arc(px, py, r, 0, Math.PI * 2);
+          ctx.strokeStyle = accentColor;
+          ctx.globalAlpha = r === 16 ? 0.9 : r === 30 ? 0.5 : 0.25;
+          ctx.lineWidth = r === 16 ? 2.5 : 1.6;
+          ctx.stroke();
+        }
+      }
+    }
+
+    ctx.restore();
   });
 }
